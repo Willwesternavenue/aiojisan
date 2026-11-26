@@ -119,7 +119,7 @@ function formatDate(value: string): string {
         <!-- 一覧 -->
         <div class="space-y-4">
           {incidents.map(incident => (
-            <article class="p-5 border border-border rounded-lg bg-surface">
+            <article id={incident.id} class="p-5 border border-border rounded-lg bg-surface scroll-mt-24">
               <div class="flex flex-wrap items-center gap-3 mb-2">
                 <time class="text-xs text-text-muted tabular-nums" datetime={incident.reportedOn}>
                   {formatDate(incident.reportedOn)} 公表
@@ -203,6 +203,10 @@ function formatDate(value: string): string {
         </li>
         <li>事実として書ける範囲が確定しているもの。推測や評価は書きません。</li>
       </ul>
+      <p class="text-sm text-text-secondary leading-relaxed mt-4">
+        レベル2の運転支援中に起きた接触事故も、システムの判断が関わっているものは対象にしています。
+        当該組織が公式SNSアカウントでのみ公表した事例も、投稿そのものを参照できる場合は一次情報として扱います。
+      </p>
       <p class="text-sm text-text-secondary leading-relaxed mt-4">
         誤りを見つけた場合や、掲載内容について指摘がある場合は
         <a href="/about" class="text-accent hover:underline">About</a>
