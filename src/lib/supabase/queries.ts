@@ -192,15 +192,44 @@ export async function getArticleById(id: string) {
   return data as ArticleWithInsights;
 }
 
-export async function articleExistsByUrl(canonicalUrl: string): Promise<boolean> {
-  const db = getAdminClient();
-  const { count, error } = await db
-    .from('articles')
-    .select('id', { count: 'exact', head: true })
-    .eq('canonical_url', canonicalUrl);
+/**
+ * Of these candidate URLs, which do we already have?
+ *
+ * One query per batch instead of one per candidate: the per-candidate version
+ * was asking "do I have this URL?" 572 times a run, 96 runs a day — some 55,000
+ * round trips to answer a question that fits in 22.
+ *
+ * Both URL columns are checked. `original_url` is where the feed pointed us and
+ * `canonical_url` is what the page claims to be; for a syndicated article they
+ * differ, and matching only the canonical meant the feed's own URL was never
+ * recognised, so the page was fetched again every run just to be discarded.
+ */
+export async function getKnownCandidateUrls(urls: string[]): Promise<Set<string>> {
+  const known = new Set<string>();
+  if (urls.length === 0) return known;
 
-  if (error) throw new Error(`articleExistsByUrl: ${error.message}`);
-  return (count ?? 0) > 0;
+  const db = getAdminClient();
+  // PostgREST puts the whole list in the query string, so keep each one short
+  // enough to stay well inside the URL length a proxy will carry.
+  const CHUNK = 40;
+
+  for (let i = 0; i < urls.length; i += CHUNK) {
+    const chunk = urls.slice(i, i + CHUNK);
+
+    for (const column of ['canonical_url', 'original_url'] as const) {
+      const { data, error } = await db
+        .from('articles')
+        .select(column)
+        .in(column, chunk);
+
+      // A failed lookup must not be read as "we don't have it" — that would
+      // republish work we already did. Let the caller's error handling see it.
+      if (error) throw new Error(`getKnownCandidateUrls(${column}): ${error.message}`);
+      for (const row of data ?? []) known.add((row as Record<string, string>)[column]);
+    }
+  }
+
+  return known;
 }
 
 export async function articleExistsByHash(hash: string): Promise<boolean> {
@@ -221,6 +250,15 @@ export async function articleExistsByHash(hash: string): Promise<boolean> {
 // a 500, a write that failed — is deliberately NOT remembered here: those must
 // be retried.
 
+/**
+ * How long a discarded candidate stays discarded. The reasons we remember are
+ * properties of the URL, so re-checking buys nothing on the next run — but a
+ * fixed extractor or a lifted paywall should be picked up eventually, which is
+ * why a skip expires at all. Rows past the window are no longer in effect and
+ * get purged, so the table and the sources page show only live decisions.
+ */
+export const SKIP_RECHECK_DAYS = 7;
+
 export type SkipReason =
   | 'thin_body'          // fetched fine, carried no usable text, no feed summary to use
   | 'duplicate_content'; // already stored under a different URL
@@ -233,7 +271,7 @@ export type SkipReason =
  */
 export async function getSkippedCandidateUrls(
   sourceId: string,
-  recheckAfterDays: number,
+  recheckAfterDays: number = SKIP_RECHECK_DAYS,
 ): Promise<Map<string, SkipReason>> {
   const db = getAdminClient();
   const cutoff = new Date(Date.now() - recheckAfterDays * 86_400_000).toISOString();
@@ -249,6 +287,49 @@ export async function getSkippedCandidateUrls(
     return new Map();
   }
   return new Map((data ?? []).map(row => [row.url as string, row.reason as SkipReason]));
+}
+
+export interface SkippedCandidateRow {
+  url: string;
+  reason: SkipReason;
+  detail: string | null;
+  attempts: number;
+  first_attempt_at: string;
+  last_attempt_at: string;
+  sources: { name: string } | null;
+}
+
+/**
+ * Everything the pipeline is currently choosing not to fetch, for the sources
+ * page. A skip is a decision the system made on its own, so it has to be
+ * visible: an invisible one is how a source goes quiet without anyone noticing.
+ */
+export async function getSkippedCandidates(limit = 100): Promise<SkippedCandidateRow[]> {
+  const db = getAdminClient();
+  const cutoff = new Date(Date.now() - SKIP_RECHECK_DAYS * 86_400_000).toISOString();
+
+  const { data, error } = await db
+    .from('skipped_candidates')
+    .select('url, reason, detail, attempts, first_attempt_at, last_attempt_at, sources(name)')
+    .gte('last_attempt_at', cutoff)
+    .order('attempts', { ascending: false })
+    .limit(limit);
+
+  if (error) return [];
+  return (data ?? []) as unknown as SkippedCandidateRow[];
+}
+
+/**
+ * Drop skips that have passed their recheck window. They no longer suppress
+ * anything, so keeping them would only inflate the table and put decisions on
+ * the sources page that are not actually in force. Never throws.
+ */
+export async function purgeExpiredSkips(): Promise<void> {
+  const db = getAdminClient();
+  const cutoff = new Date(Date.now() - SKIP_RECHECK_DAYS * 86_400_000).toISOString();
+
+  const { error } = await db.from('skipped_candidates').delete().lt('last_attempt_at', cutoff);
+  if (error) logger.warn('Failed to purge expired skips', { error: error.message });
 }
 
 /**

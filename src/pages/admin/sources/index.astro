@@ -1,8 +1,27 @@
 ---
 import AdminLayout from '@/layouts/AdminLayout.astro';
-import { getAllSources } from '@/lib/supabase/queries';
+import { getAllSources, getSkippedCandidates } from '@/lib/supabase/queries';
 
 const sources = await getAllSources().catch(() => []);
+
+// Candidates the pipeline has decided not to fetch again. This is a decision
+// the system makes on its own, so it belongs on screen: a skip nobody can see
+// is how a source stops delivering without anyone noticing.
+const skipped = await getSkippedCandidates().catch(() => []);
+
+const SKIP_LABEL: Record<string, string> = {
+  thin_body:         '本文が取れない',
+  duplicate_content: '既存記事と同一',
+};
+
+const SKIP_NOTE: Record<string, string> = {
+  thin_body:         'ページは取得できるが本文がなく、フィードの要約も短すぎて代用できません',
+  duplicate_content: '転載記事などで、本家のURLで既に保存済みです',
+};
+
+function daysSince(iso: string): number {
+  return Math.floor((Date.now() - new Date(iso).getTime()) / 86_400_000);
+}
 ---
 
 <AdminLayout title="ソース管理" activeNav="sources">
@@ -49,4 +68,51 @@ const sources = await getAllSources().catch(() => []);
       </div>
     ))}
   </div>
+
+  <section class="mt-10">
+    <div class="flex items-baseline justify-between gap-4 mb-2">
+      <h2 class="text-sm font-semibold text-text-primary">取得を見送っている記事</h2>
+      <p class="text-xs text-text-muted">{skipped.length} 件・7日で再確認</p>
+    </div>
+    <p class="text-xs text-text-secondary mb-3">
+      一度取得して使えなかったURLです。毎回ダウンロードして捨てるのを避けるため記録しています。
+      一時的な失敗（タイムアウトなど）は記録せず、次回また試します。
+    </p>
+
+    <div class="bg-surface border border-border rounded-md divide-y divide-border">
+      {skipped.length === 0 && (
+        <p class="px-5 py-8 text-center text-sm text-text-muted">
+          見送っている記事はありません
+        </p>
+      )}
+      {skipped.map(row => (
+        <div class="px-5 py-3">
+          <div class="flex items-baseline gap-2 flex-wrap">
+            <span class:list={[
+              'text-xs font-medium',
+              row.reason === 'thin_body' ? 'text-score-low' : 'text-text-secondary',
+            ]}>
+              {SKIP_LABEL[row.reason] ?? row.reason}
+            </span>
+            <span class="text-xs text-text-muted">{row.sources?.name ?? '—'}</span>
+            <span class="text-xs text-text-muted">
+              {row.attempts} 回・初回 {daysSince(row.first_attempt_at)} 日前
+            </span>
+          </div>
+          <a
+            href={row.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="text-xs text-accent hover:underline break-all mt-1 inline-block"
+          >
+            {row.url}
+          </a>
+          <p class="text-xs text-text-secondary mt-0.5">{SKIP_NOTE[row.reason] ?? ''}</p>
+          {row.detail && (
+            <p class="text-[11px] text-text-muted mt-0.5 font-mono break-all">{row.detail}</p>
+          )}
+        </div>
+      ))}
+    </div>
+  </section>
 </AdminLayout>

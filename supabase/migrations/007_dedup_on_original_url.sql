@@ -1,0 +1,14 @@
+-- Make the pre-fetch dedup able to use original_url.
+--
+-- A row stores two URLs: original_url is where the feed pointed us, and
+-- canonical_url is what the page itself claims to be. For a syndicated article
+-- they differ — ロボスタ republishes Response.jp and links back to it — so the
+-- article lands under the Response.jp URL and the dedup, which only looked at
+-- canonical_url, never recognised the ロボスタ URL the feed keeps offering. The
+-- page was fetched again on every run just so the content-hash check could
+-- throw it away.
+--
+-- Checking both columns catches those before the fetch, and retroactively, for
+-- every article already stored. This index is what makes that check cheap: the
+-- pipeline asks for up to sixty URLs at a time, once per source per run.
+CREATE INDEX IF NOT EXISTS idx_articles_original_url ON articles(original_url);

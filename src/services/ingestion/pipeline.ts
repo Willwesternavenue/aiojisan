@@ -13,8 +13,8 @@ import { createLogger } from '@/lib/logger';
 import { fetchCandidates, fetchPage } from './fetcher';
 import { extractArticle, hashContent } from './extractor';
 import {
-  articleExistsByUrl,
   articleExistsByHash,
+  getKnownCandidateUrls,
   getSkippedCandidateUrls,
   rememberSkippedCandidate,
 } from '@/lib/supabase/queries';
@@ -27,11 +27,6 @@ const MIN_BODY_CHARS = 400;
 // Feed summaries are short by nature — enough to score on, not enough to be
 // mistaken for a body.
 const MIN_FEED_FALLBACK_CHARS = 60;
-// How long a discarded candidate stays discarded. The reasons we remember are
-// properties of the URL, so re-checking buys nothing on the next run — but an
-// extractor fix or a lifted paywall should be picked up eventually, which is
-// why a skip expires at all.
-const SKIP_RECHECK_DAYS = 7;
 
 const logger = createLogger('pipeline');
 
@@ -68,10 +63,13 @@ export async function runSourceIngestion(source: Source): Promise<IngestionResul
     // 2. Process each candidate
     const config = source.extraction_config as Record<string, unknown>;
 
-    // Candidates we have already fetched and discarded. Loaded once per run:
-    // the alternative is downloading the same unusable pages every 15 minutes,
-    // which four URLs were doing 96 times a day each.
-    const alreadyDiscarded = await getSkippedCandidateUrls(source.id, SKIP_RECHECK_DAYS);
+    // Both lookups are done once for the whole batch rather than once per
+    // candidate. Asking per candidate meant 572 round trips a run, 96 runs a
+    // day, to answer questions that fit in a couple of queries.
+    const alreadyStored = await getKnownCandidateUrls(
+      candidates.map(c => c.url).filter(Boolean),
+    );
+    const alreadyDiscarded = await getSkippedCandidateUrls(source.id);
 
     // Pages that came back as a near-empty shell with no feed summary to fall
     // back on — the quiet failure mode this guards against. Counted whether we
@@ -85,9 +83,8 @@ export async function runSourceIngestion(source: Source): Promise<IngestionResul
       if (!candidate.url) continue;
 
       try {
-        // Dedup check by URL before fetching full page
-        const urlExists = await articleExistsByUrl(candidate.url);
-        if (urlExists) continue;
+        // Already have it, under either the feed's URL or the page's own.
+        if (alreadyStored.has(candidate.url)) continue;
 
         // Known dead end: fetched before, discarded then, nothing has changed.
         const discardedReason = alreadyDiscarded.get(candidate.url);
@@ -159,7 +156,10 @@ export async function runSourceIngestion(source: Source): Promise<IngestionResul
           continue;
         }
 
-        // Insert into articles table
+        // The row deliberately does not carry raw_html. Nothing has ever read
+        // it, and 50,000 articles of stored page source had grown to roughly
+        // 7 GB of text — for a re-extraction path that does not exist. If one
+        // is ever needed, the page can be fetched again.
         const { error: insertError } = await db.from('articles').insert({
           source_id: source.id,
           original_url: extracted.originalUrl,
@@ -169,7 +169,6 @@ export async function runSourceIngestion(source: Source): Promise<IngestionResul
           title: usedFeedFallback && candidate.title ? candidate.title : extracted.title,
           author: extracted.author,
           published_at: extracted.publishedAt ?? candidate.publishedAt ?? null,
-          raw_html: extracted.rawHtml,
           extracted_text: extractedText,
           excerpt: extracted.excerpt,
           main_image_url: extracted.mainImageUrl,
