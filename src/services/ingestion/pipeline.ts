@@ -12,7 +12,12 @@ import {
 import { createLogger } from '@/lib/logger';
 import { fetchCandidates, fetchPage } from './fetcher';
 import { extractArticle, hashContent } from './extractor';
-import { articleExistsByUrl, articleExistsByHash } from '@/lib/supabase/queries';
+import {
+  articleExistsByUrl,
+  articleExistsByHash,
+  getSkippedCandidateUrls,
+  rememberSkippedCandidate,
+} from '@/lib/supabase/queries';
 import type { Source } from '@/types/database';
 import type { IngestionResult } from '@/types/ingestion';
 
@@ -22,6 +27,11 @@ const MIN_BODY_CHARS = 400;
 // Feed summaries are short by nature — enough to score on, not enough to be
 // mistaken for a body.
 const MIN_FEED_FALLBACK_CHARS = 60;
+// How long a discarded candidate stays discarded. The reasons we remember are
+// properties of the URL, so re-checking buys nothing on the next run — but an
+// extractor fix or a lifted paywall should be picked up eventually, which is
+// why a skip expires at all.
+const SKIP_RECHECK_DAYS = 7;
 
 const logger = createLogger('pipeline');
 
@@ -58,9 +68,18 @@ export async function runSourceIngestion(source: Source): Promise<IngestionResul
     // 2. Process each candidate
     const config = source.extraction_config as Record<string, unknown>;
 
-    // Counts pages that came back as a near-empty shell with no feed summary
-    // to fall back on — the quiet failure mode this guards against.
-    let thinBodyCount = 0;
+    // Candidates we have already fetched and discarded. Loaded once per run:
+    // the alternative is downloading the same unusable pages every 15 minutes,
+    // which four URLs were doing 96 times a day each.
+    const alreadyDiscarded = await getSkippedCandidateUrls(source.id, SKIP_RECHECK_DAYS);
+
+    // Pages that came back as a near-empty shell with no feed summary to fall
+    // back on — the quiet failure mode this guards against. Counted whether we
+    // fetched them this run or skipped them from the cache, because "this
+    // source yields no text" is true either way.
+    let thinBodyFresh = 0;
+    let thinBodyRemembered = 0;
+    let discardedFromCache = 0;
 
     for (const candidate of candidates) {
       if (!candidate.url) continue;
@@ -69,6 +88,14 @@ export async function runSourceIngestion(source: Source): Promise<IngestionResul
         // Dedup check by URL before fetching full page
         const urlExists = await articleExistsByUrl(candidate.url);
         if (urlExists) continue;
+
+        // Known dead end: fetched before, discarded then, nothing has changed.
+        const discardedReason = alreadyDiscarded.get(candidate.url);
+        if (discardedReason) {
+          discardedFromCache++;
+          if (discardedReason === 'thin_body') thinBodyRemembered++;
+          continue;
+        }
 
         // Fetch article page
         const html = await fetchPage(candidate.url);
@@ -94,12 +121,18 @@ export async function runSourceIngestion(source: Source): Promise<IngestionResul
             extractedText = feedText;
             usedFeedFallback = true;
           } else {
-            thinBodyCount++;
+            thinBodyFresh++;
             logger.warn('Article body too short and no usable feed summary', {
               source: source.name,
               url: candidate.url,
               bodyChars: extracted.extractedText.length,
               feedChars: feedText.length,
+            });
+            await rememberSkippedCandidate({
+              url: candidate.url,
+              sourceId: source.id,
+              reason: 'thin_body',
+              detail: `body ${extracted.extractedText.length} chars, feed summary ${feedText.length} chars`,
             });
             continue;
           }
@@ -111,9 +144,20 @@ export async function runSourceIngestion(source: Source): Promise<IngestionResul
         // drop all but the first.
         const contentHash = usedFeedFallback ? hashContent(extractedText) : extracted.hash;
 
-        // Dedup check by content hash
+        // Dedup check by content hash. Reaching this point means the feed's
+        // URL for the article is not the one we stored it under — usually the
+        // page's own canonical link — so the URL check above will never catch
+        // it and the page would be downloaded again on every single run.
         const hashExists = await articleExistsByHash(contentHash);
-        if (hashExists) continue;
+        if (hashExists) {
+          await rememberSkippedCandidate({
+            url: candidate.url,
+            sourceId: source.id,
+            reason: 'duplicate_content',
+            detail: `already stored as ${extracted.canonicalUrl}`,
+          });
+          continue;
+        }
 
         // Insert into articles table
         const { error: insertError } = await db.from('articles').insert({
@@ -155,9 +199,11 @@ export async function runSourceIngestion(source: Source): Promise<IngestionResul
     }
 
     // Every candidate came back as an empty shell: the source is effectively
-    // dead even though not one request failed.
-    if (thinBodyCount > 0 && thinBodyCount === result.itemsFound) {
-      await recordThinBodyAlert(source.name, thinBodyCount, result.itemsFound);
+    // dead even though not one request failed. The remembered ones count too —
+    // once they are all cached, a dead source would otherwise look quiet.
+    const thinBodyTotal = thinBodyFresh + thinBodyRemembered;
+    if (thinBodyTotal > 0 && thinBodyTotal === result.itemsFound) {
+      await recordThinBodyAlert(source.name, thinBodyTotal, result.itemsFound);
     }
 
     // Mark run complete
@@ -178,7 +224,7 @@ export async function runSourceIngestion(source: Source): Promise<IngestionResul
     // on it was wrong: ロボスタ carries one article that never extracts, so its
     // count is never zero, and a single 502 from 11/19 sat on the dashboard for
     // a week while the source delivered fifty items every fifteen minutes.
-    if (thinBodyCount === 0) {
+    if (thinBodyTotal === 0) {
       await resolveThinBodyAlerts(source.name);
     }
 
@@ -186,6 +232,7 @@ export async function runSourceIngestion(source: Source): Promise<IngestionResul
       source: source.name,
       found: result.itemsFound,
       inserted: result.itemsInserted,
+      discardedFromCache,
     });
 
   } catch (err) {

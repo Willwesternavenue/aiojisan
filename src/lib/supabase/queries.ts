@@ -2,7 +2,10 @@
 // All functions use the admin client
 
 import { getAdminClient } from './server';
+import { createLogger } from '@/lib/logger';
 import type { Source, Article, ArticleWithInsights, GeneratedDraft } from '@/types';
+
+const logger = createLogger('queries');
 
 // ── Sources ──────────────────────────────────────────────────────────────────
 
@@ -209,6 +212,69 @@ export async function articleExistsByHash(hash: string): Promise<boolean> {
 
   if (error) throw new Error(`articleExistsByHash: ${error.message}`);
   return (count ?? 0) > 0;
+}
+
+// ── Skipped candidates ───────────────────────────────────────────────────────
+// A candidate we fetched and then discarded on purpose. Both reasons below are
+// properties of the URL rather than of the moment, so re-fetching it on the
+// next run can only reach the same conclusion. Transient trouble — a timeout,
+// a 500, a write that failed — is deliberately NOT remembered here: those must
+// be retried.
+
+export type SkipReason =
+  | 'thin_body'          // fetched fine, carried no usable text, no feed summary to use
+  | 'duplicate_content'; // already stored under a different URL
+
+/**
+ * This source's remembered skips that are still inside the recheck window.
+ *
+ * Never throws. The cache is an optimisation, and a run that cannot read it
+ * must still ingest — it just does the wasted fetches it did before.
+ */
+export async function getSkippedCandidateUrls(
+  sourceId: string,
+  recheckAfterDays: number,
+): Promise<Map<string, SkipReason>> {
+  const db = getAdminClient();
+  const cutoff = new Date(Date.now() - recheckAfterDays * 86_400_000).toISOString();
+
+  const { data, error } = await db
+    .from('skipped_candidates')
+    .select('url, reason')
+    .eq('source_id', sourceId)
+    .gte('last_attempt_at', cutoff);
+
+  if (error) {
+    logger.warn('Could not read the skipped-candidate cache', { error: error.message });
+    return new Map();
+  }
+  return new Map((data ?? []).map(row => [row.url as string, row.reason as SkipReason]));
+}
+
+/**
+ * Record that this candidate was fetched and discarded, so the next run skips
+ * it without downloading the page. Never throws, for the same reason.
+ */
+export async function rememberSkippedCandidate(opts: {
+  url: string;
+  sourceId: string;
+  reason: SkipReason;
+  detail?: string;
+}): Promise<void> {
+  const db = getAdminClient();
+  const { error } = await db.rpc('remember_skipped_candidate', {
+    p_url: opts.url,
+    p_source_id: opts.sourceId,
+    p_reason: opts.reason,
+    p_detail: opts.detail ?? null,
+  });
+
+  if (error) {
+    logger.warn('Could not remember a discarded candidate', {
+      url: opts.url,
+      error: error.message,
+    });
+  }
 }
 
 // ── Drafts ───────────────────────────────────────────────────────────────────
