@@ -3,7 +3,11 @@
 
 import { getAdminClient } from '@/lib/supabase/server';
 import { getEnabledSources } from '@/lib/supabase/queries';
-import { recordSourceFailureAlert, recordThinBodyAlert } from '@/services/alerts';
+import {
+  recordSourceFailureAlert,
+  recordThinBodyAlert,
+  resolveSourceFailureAlerts,
+} from '@/services/alerts';
 import { createLogger } from '@/lib/logger';
 import { fetchCandidates, fetchPage } from './fetcher';
 import { extractArticle, hashContent } from './extractor';
@@ -163,6 +167,12 @@ export async function runSourceIngestion(source: Source): Promise<IngestionResul
         items_found: result.itemsFound,
         items_inserted: result.itemsInserted,
       }).eq('id', runId);
+    }
+
+    // The run finished without throwing and the pages carried text, so this
+    // source is healthy again — clear anything it had outstanding.
+    if (thinBodyCount === 0) {
+      await resolveSourceFailureAlerts(source.name);
     }
 
     logger.info('Source run complete', {

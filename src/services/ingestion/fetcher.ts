@@ -8,13 +8,18 @@ import type { RawArticleCandidate, ExtractionConfig } from '@/types/ingestion';
 import type { Source } from '@/types/database';
 
 const logger = createLogger('fetcher');
-const rssParser = new Parser();
-
 const DEFAULT_HEADERS = {
   'User-Agent': 'AIojisan-bot/1.0 (+https://aiojisan.com)',
   'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
   'Accept-Language': 'ja,en;q=0.5',
 };
+
+// rss-parser sends `User-Agent: rss-parser` unless told otherwise, and some
+// publishers reject it outright — TechCrunch 403'd both our feeds for eight
+// days on that alone, while the same URL served fine with our own agent. The
+// article-page fetcher below has always sent DEFAULT_HEADERS; feed fetching
+// was the one path that did not.
+const rssParser = new Parser({ headers: DEFAULT_HEADERS });
 
 // ── RSS ───────────────────────────────────────────────────────────────────────
 

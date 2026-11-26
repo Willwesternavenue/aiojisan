@@ -4,6 +4,7 @@
 import type { APIRoute } from 'astro';
 import { requireCronAuth } from '@/lib/auth';
 import { runAllEnabledSources } from '@/services/ingestion/pipeline';
+import { purgeStaleAlerts } from '@/services/alerts';
 import { createLogger } from '@/lib/logger';
 
 const logger = createLogger('cron:fetch-sources');
@@ -24,6 +25,10 @@ async function handler(request: Request): Promise<Response> {
 
   try {
     const results = await runAllEnabledSources();
+
+    // Housekeeping: the dashboard and status digest both look back 7 days, so
+    // anything older is dead weight. Cheap, and this is the most frequent cron.
+    await purgeStaleAlerts();
 
     const summary = {
       sources: results.length,

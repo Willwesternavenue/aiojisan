@@ -166,7 +166,12 @@ export async function recordSourceFailureAlert(
     kind: 'source_failed',
     message: `source "${sourceName}": ingestion failed — ${detail}`,
     dedupeKey: `source "${sourceName}":`,
-    dedupeWindowHours: 6,
+    // Was 6h, which meant a persistent failure wrote four rows a day: two
+    // blocked TechCrunch feeds produced 69 of the 88 alerts on the dashboard
+    // and buried a single post that actually needed a category fixing. A
+    // standing fault only needs saying once every few days; it is cleared
+    // automatically the moment the source delivers again.
+    dedupeWindowHours: 72,
   });
 }
 
@@ -243,4 +248,29 @@ export async function resolveAlerts(kind: AlertKind, dedupeKey?: string): Promis
  */
 export async function resolveSocialFailureAlerts(): Promise<void> {
   await resolveAlerts('social_failed');
+}
+
+/**
+ * A source delivered again, so whatever was failing is fixed. Clears that
+ * source's alerts rather than waiting for the dedup window to lapse.
+ */
+export async function resolveSourceFailureAlerts(sourceName: string): Promise<void> {
+  await resolveAlerts('source_failed', `source "${sourceName}":`);
+  await resolveAlerts('thin_body', `source "${sourceName}":`);
+}
+
+/**
+ * Drop alerts older than the dashboard's own window. Nothing read them, and
+ * nothing will — the dashboard and the status digest both look back 7 days,
+ * so older rows are only weight. Runs opportunistically, never throws.
+ */
+export async function purgeStaleAlerts(olderThanDays = 14): Promise<void> {
+  try {
+    const db = getAdminClient();
+    const cutoff = new Date(Date.now() - olderThanDays * 86_400_000).toISOString();
+    const { error } = await db.from('system_alerts').delete().lt('created_at', cutoff);
+    if (error) logger.warn('Failed to purge stale alerts', { error: error.message });
+  } catch (err) {
+    logger.warn('Failed to purge stale alerts', { err: String(err) });
+  }
 }
