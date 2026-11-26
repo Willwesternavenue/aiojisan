@@ -251,11 +251,21 @@ export async function resolveSocialFailureAlerts(): Promise<void> {
 }
 
 /**
- * A source delivered again, so whatever was failing is fixed. Clears that
- * source's alerts rather than waiting for the dedup window to lapse.
+ * A source's run completed without throwing, so fetching it works again.
+ *
+ * Only `source_failed` is cleared here. A thin body is a different condition
+ * with its own alert and its own recovery signal: tying the two together meant
+ * one article that could not be extracted — a gated page whose feed summary
+ * fell just short of the fallback floor — held ロボスタ permanently "unhealthy",
+ * so a single 502 on 11/19 stayed on the dashboard for a week while the source
+ * was in fact delivering fifty items every quarter of an hour.
  */
 export async function resolveSourceFailureAlerts(sourceName: string): Promise<void> {
   await resolveAlerts('source_failed', `source "${sourceName}":`);
+}
+
+/** Every page this source returned carried usable text again. */
+export async function resolveThinBodyAlerts(sourceName: string): Promise<void> {
   await resolveAlerts('thin_body', `source "${sourceName}":`);
 }
 

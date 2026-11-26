@@ -7,6 +7,7 @@ import {
   recordSourceFailureAlert,
   recordThinBodyAlert,
   resolveSourceFailureAlerts,
+  resolveThinBodyAlerts,
 } from '@/services/alerts';
 import { createLogger } from '@/lib/logger';
 import { fetchCandidates, fetchPage } from './fetcher';
@@ -169,10 +170,16 @@ export async function runSourceIngestion(source: Source): Promise<IngestionResul
       }).eq('id', runId);
     }
 
-    // The run finished without throwing and the pages carried text, so this
-    // source is healthy again — clear anything it had outstanding.
+    // The run finished without throwing, so the feed is reachable and parses:
+    // whatever ingestion failure was on record is over.
+    await resolveSourceFailureAlerts(source.name);
+
+    // A thin body is a separate condition and recovers separately. Gating both
+    // on it was wrong: ロボスタ carries one article that never extracts, so its
+    // count is never zero, and a single 502 from 11/19 sat on the dashboard for
+    // a week while the source delivered fifty items every fifteen minutes.
     if (thinBodyCount === 0) {
-      await resolveSourceFailureAlerts(source.name);
+      await resolveThinBodyAlerts(source.name);
     }
 
     logger.info('Source run complete', {
