@@ -161,6 +161,19 @@ export async function generateDraftForArticle(
     }
   }
 
+  // Every pillar failed to resolve to a WordPress category id. Such a post cannot
+  // be sectioned: it is absent from every section list and is mislabeled as the
+  // first display pillar in the unfiltered list. Abort before creating the post —
+  // no WordPress post and no Supabase row exist yet, so the article stays
+  // unprocessed and is retried on a later run.
+  if (categoryIds.length === 0) {
+    throw new Error(
+      `Pillar category resolution failed for all candidates (${pillarCategories
+        .map(category => category.slug)
+        .join(', ')}) on article ${articleId}; aborting publish to avoid an unsectionable post`,
+    );
+  }
+
   const { id: wpPostId } = await createWordPressDraft(
     selectedTitle,
     draft.body,
