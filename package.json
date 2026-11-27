@@ -6,7 +6,8 @@
     "dev": "astro dev",
     "build": "astro build",
     "preview": "astro preview",
-    "astro": "astro"
+    "astro": "astro",
+    "regress:wordpress-client": "node scripts/regress-wordpress-client.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.90.0",
