@@ -334,8 +334,10 @@ export async function listPublishedPostsWithPlaceholderImage(): Promise<Placehol
       );
     } catch (err) {
       const msg = String(err);
-      // WordPress returns 400 rest_post_invalid_page_number when paging past the end
-      if (msg.includes('invalid_page_number') || msg.includes('WordPress API error 400')) break;
+      // WordPress returns 400 rest_post_invalid_page_number when paging past the end.
+      // Only that specific code means end-of-pagination — any other 400 is a real
+      // failure and must propagate rather than silently truncating the result set.
+      if (msg.includes('invalid_page_number')) break;
       throw err;
     }
     if (batch.length === 0) break;
